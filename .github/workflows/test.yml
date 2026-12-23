@@ -1,0 +1,37 @@
+# roc test of the package on the pinned Roc nightly (the `roc:` entry of package/main.roc),
+# then the bundle of a release, checked from a local server (scripts/release.sh).
+name: test
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch Roc
+        run: |
+          set -euo pipefail
+          nightly=$(sed -n 's/^[[:space:]]*roc: "nightly-\([^"]*\)",$/\1/p' package/main.roc)
+          test -n "$nightly"
+          mkdir -p .tmp/roc tools/roc
+          curl -sSfL -o .tmp/roc.tar.gz "https://github.com/roc-lang/nightlies/releases/download/nightly-$nightly/roc_nightly-linux_x86_64-$nightly.tar.gz"
+          tar -xzf .tmp/roc.tar.gz -C .tmp/roc
+          found=$(find .tmp/roc -type f -name roc | head -1)
+          cp "$found" tools/roc/roc
+          chmod +x tools/roc/roc
+          tools/roc/roc version
+      - name: roc fmt --check
+        run: tools/roc/roc fmt --check package tests
+      - name: roc check
+        run: tools/roc/roc check --specialize=yes package/main.roc
+      - name: roc test (--specialize=yes)
+        run: tools/roc/roc test --specialize=yes tests/main.roc
+      - name: roc test (default lowering)
+        run: tools/roc/roc test tests/main.roc
+      - name: Bundle and check the bundle
+        run: RELEASE_ALLOW_DIRTY=1 ROC=$PWD/tools/roc/roc scripts/release.sh 0.0.0 .tmp/dist
