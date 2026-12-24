@@ -9,7 +9,7 @@ Name the bundle of a release in the header of your app or package. The URL of ea
 ```roc
 app [main!] {
 	pf: platform "<your platform>",
-	msgpack: "https://github.com/Karakatiza666/roc-msgpack/releases/download/0.1.0/roc-msgpack-HASH.tar.zst",
+	msgpack: "https://github.com/Karakatiza666/roc-msgpack/releases/download/0.1.0/HASH.tar.zst",
 }
 
 import msgpack.MsgPack

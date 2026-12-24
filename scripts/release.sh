@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Bundle package/ as a Roc package for a release:
 #   scripts/release.sh VERSION [OUT_DIR]   (OUT_DIR default: dist/VERSION)
-# Writes OUT_DIR/roc-msgpack-<hash>.tar.zst, urls.txt and SHA256SUMS. The hash is the name that
+# Writes OUT_DIR/<hash>.tar.zst, urls.txt and SHA256SUMS. The hash is the name that
 # `roc bundle` gives the archive, and Roc checks it on download. Upload the .tar.zst to the
 # release VERSION; its URL is
-#   https://github.com/<owner>/roc-msgpack/releases/download/VERSION/roc-msgpack-<hash>.tar.zst
+#   https://github.com/<owner>/roc-msgpack/releases/download/VERSION/<hash>.tar.zst
 # At the end, the bundle is served from 127.0.0.1 into an empty Roc cache, and a package that
 # names it by that URL must pass `roc check` (Roc accepts the hash).
 # ROC: the roc binary (default: roc on PATH). A release needs a clean tree (RELEASE_ALLOW_DIRTY=1
@@ -40,7 +40,7 @@ while IFS= read -r f; do files+=("$f"); done < <(cd "$stage" && find . -type f !
 (cd "$stage" && HOME="$work/home" XDG_CACHE_HOME="$work/home/.cache" "$roc" bundle --output-dir "$work/bundle" --compression 19 main.roc "${files[@]}") >&2
 got=("$work"/bundle/*.tar.zst)
 [ ${#got[@]} -eq 1 ] && [ -f "${got[0]}" ] || die "roc bundle made no single archive"
-file=roc-msgpack-$(basename "${got[0]}")
+file=$(basename "${got[0]}")
 mv "${got[0]}" "$work/out/$file"
 
 # The check: an empty Roc cache downloads the bundle from a local server and checks a package on it.
