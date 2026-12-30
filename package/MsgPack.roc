@@ -58,10 +58,6 @@ MsgPack := { bytes : List(U8), declared : Bool }.{
 			a.encoder_for : MsgPack -> (a, List(U8) -> Try(List(U8), err)),
 		]
 
-	## A list or a map that `check_depth` is in: the values left in it, and for a map whether it
-	## has a key that is a `str` and one that is not.
-	Open : { left : U64, map : Bool, str_key : Bool, other_key : Bool }
-
 	a.Parseable(errs) :
 		where [
 			a.parser_for : MsgPack -> (MsgPack.State -> Try({ value : a, rest : MsgPack.State }, errs)),
@@ -148,82 +144,76 @@ MsgPack := { bytes : List(U8), declared : Bool }.{
 		if bytes.len() <= max_depth {
 			return Ok({})
 		}
-		var $open = []
+		# The list or map that `$at` is in: the values left in it, and for a map whether it has
+		# a key that is a `str` and one that is not. The root is a list of one value, and `$outer`
+		# has the lists and maps around, so its length is the depth.
+		var $left = 1.U64
+		var $map = Bool.False
+		var $str_key = Bool.False
+		var $other_key = Bool.False
+		var $outer = []
 		var $at = 0
 		while $at < bytes.len() {
-			match $open.last() {
-				Ok(frame) =>
-					if frame.left == 0 {
-						$open = $open.drop_last(1)
-						if $open.is_empty() {
-							return Ok({})
-						}
-					} else {
-						key_place = frame.map and frame.left % 2 == 0
-						b = bytes.get($at) ?? 0
-						is_str = (b >= 0xa0 and b < 0xc0) or (b >= 0xd9 and b <= 0xdb)
-						if declared and key_place and !is_str and frame.str_key and !frame.other_key {
-							$open = $open.drop_last(1)
-						} else {
-							str_key = frame.str_key or (key_place and is_str)
-							other_key = frame.other_key or (key_place and !is_str)
-							$open = $open.set($open.len() - 1, { left: frame.left - 1, map: frame.map, str_key, other_key }) ?? $open
-							match enter(bytes, $at, $open) {
-								Ok(entered) => {
-									$open = entered.open
-									$at = entered.at
-								}
-								Err(TooDeep) => return Err(InvalidMsgPack($at))
-								Err(NotMsgPack) => return Ok({})
-							}
-						}
+			b = bytes.get($at) ?? 0
+			# Whether the current list or map ends here.
+			var $ends = $left == 0
+			if declared and $map and !$ends and $left % 2 == 0 {
+				is_str = (b >= 0xa0 and b < 0xc0) or (b >= 0xd9 and b <= 0xdb)
+				$ends = !is_str and $str_key and !$other_key
+				$str_key = $str_key or is_str
+				$other_key = $other_key or !is_str
+			}
+			if $ends {
+				match $outer.last() {
+					Ok(frame) => {
+						$left = frame.left
+						$map = frame.map
+						$str_key = frame.str_key
+						$other_key = frame.other_key
+						$outer = $outer.drop_last(1)
 					}
-				# The root value.
-				Err(_) =>
-					match enter(bytes, $at, $open) {
-						Ok(entered) => {
-							if entered.open.is_empty() {
-								return Ok({})
-							}
-							$open = entered.open
-							$at = entered.at
+					Err(_) => return Ok({})
+				}
+			} else {
+				$left = $left - 1
+				# The fixed forms here, as almost all values have them.
+				if b < 0x80 or b >= 0xe0 {
+					$at = $at + 1
+				} else if b >= 0xa0 and b < 0xc0 {
+					$at = $at + 1 + (b - 0xa0).to_u64()
+				} else if b < 0xa0 or (b >= 0xdc and b <= 0xdf) {
+					if $outer.len() >= max_depth {
+						return Err(InvalidMsgPack($at))
+					}
+					is_map = b < 0x90 or b >= 0xde
+					header =
+						if is_map {
+							len_in(bytes, $at, 0x80, 0x0f, 0, 0xde, 0xdf)
+						} else {
+							len_in(bytes, $at, 0x90, 0x0f, 0, 0xdc, 0xdd)
+						}
+					match header {
+						Ok(h) => {
+							$outer = $outer.append({ left: $left, map: $map, str_key: $str_key, other_key: $other_key })
+							$left = if (is_map) 2 * h.len else h.len
+							$map = is_map
+							$str_key = Bool.False
+							$other_key = Bool.False
+							$at = h.rest
 						}
 						Err(_) => return Ok({})
 					}
+				} else {
+					match skip_value(bytes, $at) {
+						Ok(next) => {
+							$at = next
+						}
+						Err(_) => return Ok({})
+					}
+				}
 			}
 		}
 		Ok({})
-	}
-
-	## The offset after the value that starts at `at`, or after its header for a list or a map,
-	## which is then the last of `open`.
-	enter : List(U8), U64, List(MsgPack.Open) -> Try({ at : U64, open : List(MsgPack.Open) }, [TooDeep, NotMsgPack])
-	enter = |bytes, at, open| {
-		b = bytes.get(at) ?? 0
-		is_map = (b >= 0x80 and b < 0x90) or b == 0xde or b == 0xdf
-		if is_map or (b >= 0x90 and b < 0xa0) or b == 0xdc or b == 0xdd {
-			if open.len() >= max_depth {
-				return Err(TooDeep)
-			}
-			header =
-				if is_map {
-					len_in(bytes, at, 0x80, 0x0f, 0, 0xde, 0xdf)
-				} else {
-					len_in(bytes, at, 0x90, 0x0f, 0, 0xdc, 0xdd)
-				}
-			match header {
-				Ok(h) => {
-					left = if (is_map) 2 * h.len else h.len
-					Ok({ at: h.rest, open: open.append({ left, map: is_map, str_key: Bool.False, other_key: Bool.False }) })
-				}
-				Err(_) => Err(NotMsgPack)
-			}
-		} else {
-			match skip_value(bytes, at) {
-				Ok(next) => Ok({ at: next, open })
-				Err(_) => Err(NotMsgPack)
-			}
-		}
 	}
 
 	rename_field : MsgPack, Str -> Str
