@@ -38,14 +38,33 @@ MsgPack := { bytes : List(U8), declared : Bool }.{
 	## only the name, which the error does not keep: a `Str` here costs 2.4 KB at 15 types).
 	Err : [InvalidMsgPack(U64), MissingField]
 
+	## The position of the parser. `left` is the entries left in the innermost list or dict that
+	## is read one at a time, and `outer` has that count of each such list or dict around it.
+	State : { at : U64, left : U64, outer : List(U64) }
+
+	## A list or dict of at most this many entries gets its room at once. A longer one grows as
+	## it is read, so a header cannot reserve memory for entries that the bytes do not hold.
+	max_counted : U64
+	max_counted = 16
+
+	## The most lists and maps nested in each other that a read takes. A record, a dict, a list, a
+	## tuple and a tag are one each. A parser of a recursive type calls itself for each level, so
+	## bytes that nest deeper could overflow the stack.
+	max_depth : U64
+	max_depth = 128
+
 	a.Encodable(err) :
 		where [
 			a.encoder_for : MsgPack -> (a, List(U8) -> Try(List(U8), err)),
 		]
 
+	## A list or a map that `check_depth` is in: the values left in it, and for a map whether it
+	## has a key that is a `str` and one that is not.
+	Open : { left : U64, map : Bool, str_key : Bool, other_key : Bool }
+
 	a.Parseable(errs) :
 		where [
-			a.parser_for : MsgPack -> (U64 -> Try({ value : a, rest : U64 }, errs)),
+			a.parser_for : MsgPack -> (MsgPack.State -> Try({ value : a, rest : MsgPack.State }, errs)),
 		]
 
 	## The bytes of `value`. A value of any type with no function in it has an encoding, and
@@ -96,10 +115,103 @@ MsgPack := { bytes : List(U8), declared : Bool }.{
 
 	read : List(U8), Bool -> Try(a, MsgPack.Err) where [a.Parseable(MsgPack.Err)]
 	read = |bytes, declared| {
+		check_depth(bytes, declared)?
 		Shape : a
 		p = Shape.parser_for(MsgPack.{ bytes, declared })
-		r = p(0)?
-		if (r.rest == bytes.len()) Ok(r.value) else Err(InvalidMsgPack(r.rest))
+		r = p({ at: 0, left: 0, outer: [] })?
+		if (r.rest.at == bytes.len()) Ok(r.value) else Err(InvalidMsgPack(r.rest.at))
+	}
+
+	## An error at the first list or map that is nested more than `max_depth` deep. The check
+	## walks the bytes and not the type, so it also covers the values of unknown fields. It stops
+	## at a byte that is not MessagePack, where the parser stops too.
+	##
+	## In the declared-count form (`declared`) a map can have fewer entries than its header
+	## says. As the parser does for a record, the check ends a map at a key place that holds no
+	## `str`, but only when the map has a `str` key and no other key, so that a dict with other
+	## keys keeps its count. The check can count a level too many, and never one too few.
+	check_depth : List(U8), Bool -> Try({}, MsgPack.Err)
+	check_depth = |bytes, declared| {
+		# A level takes at least one byte.
+		if bytes.len() <= max_depth {
+			return Ok({})
+		}
+		var $open = []
+		var $at = 0
+		while $at < bytes.len() {
+			match $open.last() {
+				Ok(frame) =>
+					if frame.left == 0 {
+						$open = $open.drop_last(1)
+						if $open.is_empty() {
+							return Ok({})
+						}
+					} else {
+						key_place = frame.map and frame.left % 2 == 0
+						b = bytes.get($at) ?? 0
+						is_str = (b >= 0xa0 and b < 0xc0) or (b >= 0xd9 and b <= 0xdb)
+						if declared and key_place and !is_str and frame.str_key and !frame.other_key {
+							$open = $open.drop_last(1)
+						} else {
+							str_key = frame.str_key or (key_place and is_str)
+							other_key = frame.other_key or (key_place and !is_str)
+							$open = $open.set($open.len() - 1, { left: frame.left - 1, map: frame.map, str_key, other_key }) ?? $open
+							match enter(bytes, $at, $open) {
+								Ok(entered) => {
+									$open = entered.open
+									$at = entered.at
+								}
+								Err(TooDeep) => return Err(InvalidMsgPack($at))
+								Err(NotMsgPack) => return Ok({})
+							}
+						}
+					}
+				# The root value.
+				Err(_) =>
+					match enter(bytes, $at, $open) {
+						Ok(entered) => {
+							if entered.open.is_empty() {
+								return Ok({})
+							}
+							$open = entered.open
+							$at = entered.at
+						}
+						Err(_) => return Ok({})
+					}
+			}
+		}
+		Ok({})
+	}
+
+	## The offset after the value that starts at `at`, or after its header for a list or a map,
+	## which is then the last of `open`.
+	enter : List(U8), U64, List(MsgPack.Open) -> Try({ at : U64, open : List(MsgPack.Open) }, [TooDeep, NotMsgPack])
+	enter = |bytes, at, open| {
+		b = bytes.get(at) ?? 0
+		is_map = (b >= 0x80 and b < 0x90) or b == 0xde or b == 0xdf
+		if is_map or (b >= 0x90 and b < 0xa0) or b == 0xdc or b == 0xdd {
+			if open.len() >= max_depth {
+				return Err(TooDeep)
+			}
+			header =
+				if is_map {
+					len_in(bytes, at, 0x80, 0x0f, 0, 0xde, 0xdf)
+				} else {
+					len_in(bytes, at, 0x90, 0x0f, 0, 0xdc, 0xdd)
+				}
+			match header {
+				Ok(h) => {
+					left = if (is_map) 2 * h.len else h.len
+					Ok({ at: h.rest, open: open.append({ left, map: is_map, str_key: Bool.False, other_key: Bool.False }) })
+				}
+				Err(_) => Err(NotMsgPack)
+			}
+		} else {
+			match skip_value(bytes, at) {
+				Ok(next) => Ok({ at: next, open })
+				Err(_) => Err(NotMsgPack)
+			}
+		}
 	}
 
 	rename_field : MsgPack, Str -> Str
@@ -373,135 +485,155 @@ MsgPack := { bytes : List(U8), declared : Bool }.{
 
 	# ---------------------------------------------------------------- parse
 
-	parse_str : MsgPack, U64 -> Try({ value : Str, rest : U64 }, MsgPack.Err)
-	parse_str = |e, at| str_in(e.bytes, at)
+	parse_str : MsgPack, MsgPack.State -> Try({ value : Str, rest : MsgPack.State }, MsgPack.Err)
+	parse_str = |e, s| moved(s, str_in(e.bytes, s.at))
 
-	parse_bool : MsgPack, U64 -> Try({ value : Bool, rest : U64 }, MsgPack.Err)
-	parse_bool = |e, at|
-		match e.bytes.get(at) {
-			Ok(0xc2) => Ok({ value: Bool.False, rest: at + 1 })
-			Ok(0xc3) => Ok({ value: Bool.True, rest: at + 1 })
-			_ => Err(InvalidMsgPack(at))
-		}
+	parse_bool : MsgPack, MsgPack.State -> Try({ value : Bool, rest : MsgPack.State }, MsgPack.Err)
+	parse_bool = |e, s|
+		moved(
+			s,
+			match e.bytes.get(s.at) {
+				Ok(0xc2) => Ok({ value: Bool.False, rest: s.at + 1 })
+				Ok(0xc3) => Ok({ value: Bool.True, rest: s.at + 1 })
+				_ => Err(InvalidMsgPack(s.at))
+			},
+		)
 
-	parse_u8 : MsgPack, U64 -> Try({ value : U8, rest : U64 }, MsgPack.Err)
-	parse_u8 = |e, at| {
+	parse_u8 : MsgPack, MsgPack.State -> Try({ value : U8, rest : MsgPack.State }, MsgPack.Err)
+	parse_u8 = |e, s| {
+		at = s.at
 		r = unsigned_in(e.bytes, at, 255)?
-		Ok({ value: r.value.to_u8_wrap(), rest: r.rest })
+		moved(s, Ok({ value: r.value.to_u8_wrap(), rest: r.rest }))
 	}
 
-	parse_u16 : MsgPack, U64 -> Try({ value : U16, rest : U64 }, MsgPack.Err)
-	parse_u16 = |e, at| {
+	parse_u16 : MsgPack, MsgPack.State -> Try({ value : U16, rest : MsgPack.State }, MsgPack.Err)
+	parse_u16 = |e, s| {
+		at = s.at
 		r = unsigned_in(e.bytes, at, 65535)?
-		Ok({ value: r.value.to_u16_wrap(), rest: r.rest })
+		moved(s, Ok({ value: r.value.to_u16_wrap(), rest: r.rest }))
 	}
 
-	parse_u32 : MsgPack, U64 -> Try({ value : U32, rest : U64 }, MsgPack.Err)
-	parse_u32 = |e, at| {
+	parse_u32 : MsgPack, MsgPack.State -> Try({ value : U32, rest : MsgPack.State }, MsgPack.Err)
+	parse_u32 = |e, s| {
+		at = s.at
 		r = unsigned_in(e.bytes, at, 4294967295)?
-		Ok({ value: r.value.to_u32_wrap(), rest: r.rest })
+		moved(s, Ok({ value: r.value.to_u32_wrap(), rest: r.rest }))
 	}
 
-	parse_u64 : MsgPack, U64 -> Try({ value : U64, rest : U64 }, MsgPack.Err)
-	parse_u64 = |e, at| unsigned_in(e.bytes, at, 18446744073709551615)
+	parse_u64 : MsgPack, MsgPack.State -> Try({ value : U64, rest : MsgPack.State }, MsgPack.Err)
+	parse_u64 = |e, s| moved(s, unsigned_in(e.bytes, s.at, 18446744073709551615))
 
-	parse_i8 : MsgPack, U64 -> Try({ value : I8, rest : U64 }, MsgPack.Err)
-	parse_i8 = |e, at| {
+	parse_i8 : MsgPack, MsgPack.State -> Try({ value : I8, rest : MsgPack.State }, MsgPack.Err)
+	parse_i8 = |e, s| {
+		at = s.at
 		r = signed_in(e.bytes, at, -128, 127)?
-		Ok({ value: r.value.to_i8_wrap(), rest: r.rest })
+		moved(s, Ok({ value: r.value.to_i8_wrap(), rest: r.rest }))
 	}
 
-	parse_i16 : MsgPack, U64 -> Try({ value : I16, rest : U64 }, MsgPack.Err)
-	parse_i16 = |e, at| {
+	parse_i16 : MsgPack, MsgPack.State -> Try({ value : I16, rest : MsgPack.State }, MsgPack.Err)
+	parse_i16 = |e, s| {
+		at = s.at
 		r = signed_in(e.bytes, at, -32768, 32767)?
-		Ok({ value: r.value.to_i16_wrap(), rest: r.rest })
+		moved(s, Ok({ value: r.value.to_i16_wrap(), rest: r.rest }))
 	}
 
-	parse_i32 : MsgPack, U64 -> Try({ value : I32, rest : U64 }, MsgPack.Err)
-	parse_i32 = |e, at| {
+	parse_i32 : MsgPack, MsgPack.State -> Try({ value : I32, rest : MsgPack.State }, MsgPack.Err)
+	parse_i32 = |e, s| {
+		at = s.at
 		r = signed_in(e.bytes, at, -2147483648, 2147483647)?
-		Ok({ value: r.value.to_i32_wrap(), rest: r.rest })
+		moved(s, Ok({ value: r.value.to_i32_wrap(), rest: r.rest }))
 	}
 
-	parse_i64 : MsgPack, U64 -> Try({ value : I64, rest : U64 }, MsgPack.Err)
-	parse_i64 = |e, at| signed_in(e.bytes, at, I64.lowest, I64.highest)
+	parse_i64 : MsgPack, MsgPack.State -> Try({ value : I64, rest : MsgPack.State }, MsgPack.Err)
+	parse_i64 = |e, s| moved(s, signed_in(e.bytes, s.at, I64.lowest, I64.highest))
 
-	parse_u128 : MsgPack, U64 -> Try({ value : U128, rest : U64 }, MsgPack.Err)
-	parse_u128 = |e, at| wide_in(e.bytes, at)
+	parse_u128 : MsgPack, MsgPack.State -> Try({ value : U128, rest : MsgPack.State }, MsgPack.Err)
+	parse_u128 = |e, s| moved(s, wide_in(e.bytes, s.at))
 
-	parse_i128 : MsgPack, U64 -> Try({ value : I128, rest : U64 }, MsgPack.Err)
-	parse_i128 = |e, at| {
+	parse_i128 : MsgPack, MsgPack.State -> Try({ value : I128, rest : MsgPack.State }, MsgPack.Err)
+	parse_i128 = |e, s| {
+		at = s.at
 		r = wide_in(e.bytes, at)?
-		Ok({ value: r.value.to_i128_wrap(), rest: r.rest })
+		moved(s, Ok({ value: r.value.to_i128_wrap(), rest: r.rest }))
 	}
 
-	parse_dec : MsgPack, U64 -> Try({ value : Dec, rest : U64 }, MsgPack.Err)
-	parse_dec = |e, at| {
+	parse_dec : MsgPack, MsgPack.State -> Try({ value : Dec, rest : MsgPack.State }, MsgPack.Err)
+	parse_dec = |e, s| {
+		at = s.at
 		r = wide_in(e.bytes, at)?
-		Ok({ value: Dec.from_attos(r.value.to_i128_wrap()), rest: r.rest })
+		moved(s, Ok({ value: Dec.from_attos(r.value.to_i128_wrap()), rest: r.rest }))
 	}
 
-	parse_f32 : MsgPack, U64 -> Try({ value : F32, rest : U64 }, MsgPack.Err)
-	parse_f32 = |e, at| {
+	parse_f32 : MsgPack, MsgPack.State -> Try({ value : F32, rest : MsgPack.State }, MsgPack.Err)
+	parse_f32 = |e, s| {
+		at = s.at
 		if byte_at(e.bytes, at)? != 0xca {
 			return Err(InvalidMsgPack(at))
 		}
 		v = be_in(e.bytes, at + 1, 4)?
-		Ok({ value: F32.from_bits(v.to_u32_wrap()), rest: at + 5 })
+		moved(s, Ok({ value: F32.from_bits(v.to_u32_wrap()), rest: at + 5 }))
 	}
 
-	parse_f64 : MsgPack, U64 -> Try({ value : F64, rest : U64 }, MsgPack.Err)
-	parse_f64 = |e, at| {
+	parse_f64 : MsgPack, MsgPack.State -> Try({ value : F64, rest : MsgPack.State }, MsgPack.Err)
+	parse_f64 = |e, s| {
+		at = s.at
 		if byte_at(e.bytes, at)? != 0xcb {
 			return Err(InvalidMsgPack(at))
 		}
 		v = be_in(e.bytes, at + 1, 8)?
-		Ok({ value: F64.from_bits(v), rest: at + 9 })
+		moved(s, Ok({ value: F64.from_bits(v), rest: at + 9 }))
 	}
 
-	parse_list_start : MsgPack, U64 -> Try([Counted({ len : U64, rest : U64 }), Uncounted(U64)], MsgPack.Err)
-	parse_list_start = |e, at| Ok(Counted(array_in(e.bytes, at)?))
+	parse_list_start : MsgPack, MsgPack.State -> Try([Counted({ len : U64, rest : MsgPack.State }), Uncounted(MsgPack.State)], MsgPack.Err)
+	parse_list_start = |e, s| Ok(container(s, array_in(e.bytes, s.at)?))
 
-	parse_list_next : MsgPack, U64 -> Try([Item(U64), Done(U64)], MsgPack.Err)
-	parse_list_next = |_, at| Err(InvalidMsgPack(at))
+	parse_list_next : MsgPack, MsgPack.State -> Try([Item(MsgPack.State), Done(MsgPack.State)], MsgPack.Err)
+	parse_list_next = |_, s|
+		match next_entry(s) {
+			Ok(rest) => Ok(Item(rest))
+			Err(rest) => Ok(Done(rest))
+		}
 
-	parse_list_after_item : MsgPack, U64 -> Try([Continue(U64), Done(U64)], MsgPack.Err)
-	parse_list_after_item = |_, at| Err(InvalidMsgPack(at))
+	parse_list_after_item : MsgPack, MsgPack.State -> Try([Continue(MsgPack.State), Done(MsgPack.State)], MsgPack.Err)
+	parse_list_after_item = |_, s| Ok(Continue(s))
 
-	parse_tuple_start : MsgPack, U64, U64 -> Try(U64, MsgPack.Err)
-	parse_tuple_start = |e, at, count| {
-		h = array_in(e.bytes, at)?
-		if (h.len == count) Ok(h.rest) else Err(InvalidMsgPack(at))
+	parse_tuple_start : MsgPack, MsgPack.State, U64 -> Try(MsgPack.State, MsgPack.Err)
+	parse_tuple_start = |e, s, count| {
+		h = array_in(e.bytes, s.at)?
+		if (h.len == count) Ok({ ..s, at: h.rest }) else Err(InvalidMsgPack(s.at))
 	}
 
-	parse_tuple_next : MsgPack, U64, U64, U64 -> Try(U64, MsgPack.Err)
-	parse_tuple_next = |_, at, _, _| Ok(at)
+	parse_tuple_next : MsgPack, MsgPack.State, U64, U64 -> Try(MsgPack.State, MsgPack.Err)
+	parse_tuple_next = |_, s, _, _| Ok(s)
 
-	parse_tuple_end : MsgPack, U64, U64 -> Try(U64, MsgPack.Err)
-	parse_tuple_end = |_, at, _| Ok(at)
+	parse_tuple_end : MsgPack, MsgPack.State, U64 -> Try(MsgPack.State, MsgPack.Err)
+	parse_tuple_end = |_, s, _| Ok(s)
 
-	parse_record_start : MsgPack, U64 -> Try([Counted({ len : U64, rest : U64 }), Uncounted(U64)], MsgPack.Err)
-	parse_record_start = |e, at|
+	parse_record_start : MsgPack, MsgPack.State -> Try([Counted({ len : U64, rest : MsgPack.State }), Uncounted(MsgPack.State)], MsgPack.Err)
+	parse_record_start = |e, s| {
 		# A declared-count header can count absent fields, so it is not bound by the bytes left.
-		if (e.declared) Ok(Counted(len_in(e.bytes, at, 0x80, 0x0f, 0, 0xde, 0xdf)?)) else Ok(Counted(map_in(e.bytes, at)?))
+		h = if (e.declared) len_in(e.bytes, s.at, 0x80, 0x0f, 0, 0xde, 0xdf)? else map_in(e.bytes, s.at)?
+		Ok(Counted({ len: h.len, rest: { ..s, at: h.rest } }))
+	}
 
 	parse_record_field : MsgPack,
 	Encoding.FieldName.FieldNames(_shape),
-	U64 -> Try(
+	MsgPack.State -> Try(
 		[
-			Field({ field : Encoding.FieldName(_shape), rest : U64 }),
-			TryField({ name : Str, rest : U64 }),
-			TryFieldCaseless({ name : Str, rest : U64 }),
-			Continue(U64),
-			Done(U64),
+			Field({ field : Encoding.FieldName(_shape), rest : MsgPack.State }),
+			TryField({ name : Str, rest : MsgPack.State }),
+			TryFieldCaseless({ name : Str, rest : MsgPack.State }),
+			Continue(MsgPack.State),
+			Done(MsgPack.State),
 		],
 		MsgPack.Err,
 	)
-	parse_record_field = |e, names, at| {
+	parse_record_field = |e, names, s| {
+		at = s.at
 		h = match str_head_in(e.bytes, at) {
 			Ok(head) => head
 			# Declared count: the bytes end, or the next item or value starts, before the header's count.
-			Err(err) => return if (e.declared) Ok(Done(at)) else Err(err)
+			Err(err) => return if (e.declared) Ok(Done(s)) else Err(err)
 		}
 		key = e.bytes.sublist({ start: h.rest, len: h.len })
 		after = h.rest + h.len
@@ -513,32 +645,62 @@ MsgPack := { bytes : List(U8), declared : Bool }.{
 			}
 		}
 		match $found {
-			Ok(f) => Ok(Field({ field: f, rest: after }))
+			Ok(f) => Ok(Field({ field: f, rest: { ..s, at: after } }))
 			# Declared count: a key that is not a field of this record is the next key of the parent.
-			Err(_) => if (e.declared) Ok(Done(at)) else Ok(Continue(skip_value(e.bytes, after)?))
+			Err(_) => if (e.declared) Ok(Done(s)) else Ok(Continue({ ..s, at: skip_value(e.bytes, after)? }))
 		}
 	}
 
-	parse_record_after_field : MsgPack, U64 -> Try([Continue(U64), Done(U64)], MsgPack.Err)
-	parse_record_after_field = |_, at| Ok(Continue(at))
+	parse_record_after_field : MsgPack, MsgPack.State -> Try([Continue(MsgPack.State), Done(MsgPack.State)], MsgPack.Err)
+	parse_record_after_field = |_, s| Ok(Continue(s))
 
-	skip_record_field : MsgPack, U64 -> Try(U64, MsgPack.Err)
-	skip_record_field = |e, at| skip_value(e.bytes, at)
+	skip_record_field : MsgPack, MsgPack.State -> Try(MsgPack.State, MsgPack.Err)
+	skip_record_field = |e, s| Ok({ ..s, at: skip_value(e.bytes, s.at)? })
 
-	parse_dict_start : MsgPack, U64 -> Try([Counted({ len : U64, rest : U64 }), Uncounted(U64)], MsgPack.Err)
-	parse_dict_start = |e, at| Ok(Counted(map_in(e.bytes, at)?))
+	parse_dict_start : MsgPack, MsgPack.State -> Try([Counted({ len : U64, rest : MsgPack.State }), Uncounted(MsgPack.State)], MsgPack.Err)
+	parse_dict_start = |e, s| Ok(container(s, map_in(e.bytes, s.at)?))
 
-	parse_dict_next : MsgPack, U64 -> Try([Entry(U64), Done(U64)], MsgPack.Err)
-	parse_dict_next = |_, at| Err(InvalidMsgPack(at))
+	parse_dict_next : MsgPack, MsgPack.State -> Try([Entry(MsgPack.State), Done(MsgPack.State)], MsgPack.Err)
+	parse_dict_next = |_, s|
+		match next_entry(s) {
+			Ok(rest) => Ok(Entry(rest))
+			Err(rest) => Ok(Done(rest))
+		}
 
-	parse_dict_after_key : MsgPack, U64 -> Try(U64, MsgPack.Err)
-	parse_dict_after_key = |_, at| Ok(at)
+	parse_dict_after_key : MsgPack, MsgPack.State -> Try(MsgPack.State, MsgPack.Err)
+	parse_dict_after_key = |_, s| Ok(s)
 
-	parse_dict_after_entry : MsgPack, U64 -> Try([Continue(U64), Done(U64)], MsgPack.Err)
-	parse_dict_after_entry = |_, at| Ok(Continue(at))
+	parse_dict_after_entry : MsgPack, MsgPack.State -> Try([Continue(MsgPack.State), Done(MsgPack.State)], MsgPack.Err)
+	parse_dict_after_entry = |_, s| Ok(Continue(s))
 
-	parse_tag_union : MsgPack, Encoding.ParseTagUnionSpec(a, MsgPack, U64, MsgPack.Err), U64 -> Try({ value : a, rest : U64 }, MsgPack.Err)
-	parse_tag_union = |encoding, spec, at| {
+	## The state after the header `h` of a list or dict.
+	container : MsgPack.State, { len : U64, rest : U64 } -> [Counted({ len : U64, rest : MsgPack.State }), Uncounted(MsgPack.State)]
+	container = |s, h|
+		if h.len <= max_counted {
+			Counted({ len: h.len, rest: { ..s, at: h.rest } })
+		} else {
+			Uncounted({ at: h.rest, left: h.len, outer: s.outer.append(s.left) })
+		}
+
+	## `Ok` with one entry fewer left in the innermost open list, `Err` without that list.
+	next_entry : MsgPack.State -> Try(MsgPack.State, MsgPack.State)
+	next_entry = |{ at, left, outer }|
+		if left == 0 {
+			Err({ at, left: outer.last() ?? 0, outer: outer.drop_last(1) })
+		} else {
+			Ok({ at, left: left - 1, outer })
+		}
+
+	moved : MsgPack.State, Try({ value : a, rest : U64 }, MsgPack.Err) -> Try({ value : a, rest : MsgPack.State }, MsgPack.Err)
+	moved = |s, result|
+		match result {
+			Ok(r) => Ok({ value: r.value, rest: { ..s, at: r.rest } })
+			Err(e) => Err(e)
+		}
+
+	parse_tag_union : MsgPack, Encoding.ParseTagUnionSpec(a, MsgPack, MsgPack.State, MsgPack.Err), MsgPack.State -> Try({ value : a, rest : MsgPack.State }, MsgPack.Err)
+	parse_tag_union = |encoding, spec, s| {
+		at = s.at
 		h = array_in(encoding.bytes, at)?
 		name = str_in(encoding.bytes, h.rest)?
 		Encoding.ParseTagUnionSpec.parse(
@@ -546,7 +708,7 @@ MsgPack := { bytes : List(U8), declared : Bool }.{
 			{
 				tag: name.value,
 				encoding,
-				state: name.rest,
+				state: { ..s, at: name.rest },
 				start_payloads: |st, count| if (count + 1 == h.len) Ok(st) else Err(InvalidMsgPack(at)),
 				next_payload: |st, _, _| Ok(st),
 				finish_payloads: |st, _| Ok(st),
@@ -555,50 +717,50 @@ MsgPack := { bytes : List(U8), declared : Bool }.{
 		)
 	}
 
-	parse_key_str : MsgPack, U64 -> Try({ value : Str, rest : U64 }, MsgPack.Err)
-	parse_key_str = |encoding, at| MsgPack.parse_str(encoding, at)
+	parse_key_str : MsgPack, MsgPack.State -> Try({ value : Str, rest : MsgPack.State }, MsgPack.Err)
+	parse_key_str = |encoding, s| MsgPack.parse_str(encoding, s)
 
-	parse_key_bool : MsgPack, U64 -> Try({ value : Bool, rest : U64 }, MsgPack.Err)
-	parse_key_bool = |encoding, at| MsgPack.parse_bool(encoding, at)
+	parse_key_bool : MsgPack, MsgPack.State -> Try({ value : Bool, rest : MsgPack.State }, MsgPack.Err)
+	parse_key_bool = |encoding, s| MsgPack.parse_bool(encoding, s)
 
-	parse_key_u8 : MsgPack, U64 -> Try({ value : U8, rest : U64 }, MsgPack.Err)
-	parse_key_u8 = |encoding, at| MsgPack.parse_u8(encoding, at)
+	parse_key_u8 : MsgPack, MsgPack.State -> Try({ value : U8, rest : MsgPack.State }, MsgPack.Err)
+	parse_key_u8 = |encoding, s| MsgPack.parse_u8(encoding, s)
 
-	parse_key_i8 : MsgPack, U64 -> Try({ value : I8, rest : U64 }, MsgPack.Err)
-	parse_key_i8 = |encoding, at| MsgPack.parse_i8(encoding, at)
+	parse_key_i8 : MsgPack, MsgPack.State -> Try({ value : I8, rest : MsgPack.State }, MsgPack.Err)
+	parse_key_i8 = |encoding, s| MsgPack.parse_i8(encoding, s)
 
-	parse_key_u16 : MsgPack, U64 -> Try({ value : U16, rest : U64 }, MsgPack.Err)
-	parse_key_u16 = |encoding, at| MsgPack.parse_u16(encoding, at)
+	parse_key_u16 : MsgPack, MsgPack.State -> Try({ value : U16, rest : MsgPack.State }, MsgPack.Err)
+	parse_key_u16 = |encoding, s| MsgPack.parse_u16(encoding, s)
 
-	parse_key_i16 : MsgPack, U64 -> Try({ value : I16, rest : U64 }, MsgPack.Err)
-	parse_key_i16 = |encoding, at| MsgPack.parse_i16(encoding, at)
+	parse_key_i16 : MsgPack, MsgPack.State -> Try({ value : I16, rest : MsgPack.State }, MsgPack.Err)
+	parse_key_i16 = |encoding, s| MsgPack.parse_i16(encoding, s)
 
-	parse_key_u32 : MsgPack, U64 -> Try({ value : U32, rest : U64 }, MsgPack.Err)
-	parse_key_u32 = |encoding, at| MsgPack.parse_u32(encoding, at)
+	parse_key_u32 : MsgPack, MsgPack.State -> Try({ value : U32, rest : MsgPack.State }, MsgPack.Err)
+	parse_key_u32 = |encoding, s| MsgPack.parse_u32(encoding, s)
 
-	parse_key_i32 : MsgPack, U64 -> Try({ value : I32, rest : U64 }, MsgPack.Err)
-	parse_key_i32 = |encoding, at| MsgPack.parse_i32(encoding, at)
+	parse_key_i32 : MsgPack, MsgPack.State -> Try({ value : I32, rest : MsgPack.State }, MsgPack.Err)
+	parse_key_i32 = |encoding, s| MsgPack.parse_i32(encoding, s)
 
-	parse_key_u64 : MsgPack, U64 -> Try({ value : U64, rest : U64 }, MsgPack.Err)
-	parse_key_u64 = |encoding, at| MsgPack.parse_u64(encoding, at)
+	parse_key_u64 : MsgPack, MsgPack.State -> Try({ value : U64, rest : MsgPack.State }, MsgPack.Err)
+	parse_key_u64 = |encoding, s| MsgPack.parse_u64(encoding, s)
 
-	parse_key_i64 : MsgPack, U64 -> Try({ value : I64, rest : U64 }, MsgPack.Err)
-	parse_key_i64 = |encoding, at| MsgPack.parse_i64(encoding, at)
+	parse_key_i64 : MsgPack, MsgPack.State -> Try({ value : I64, rest : MsgPack.State }, MsgPack.Err)
+	parse_key_i64 = |encoding, s| MsgPack.parse_i64(encoding, s)
 
-	parse_key_u128 : MsgPack, U64 -> Try({ value : U128, rest : U64 }, MsgPack.Err)
-	parse_key_u128 = |encoding, at| MsgPack.parse_u128(encoding, at)
+	parse_key_u128 : MsgPack, MsgPack.State -> Try({ value : U128, rest : MsgPack.State }, MsgPack.Err)
+	parse_key_u128 = |encoding, s| MsgPack.parse_u128(encoding, s)
 
-	parse_key_i128 : MsgPack, U64 -> Try({ value : I128, rest : U64 }, MsgPack.Err)
-	parse_key_i128 = |encoding, at| MsgPack.parse_i128(encoding, at)
+	parse_key_i128 : MsgPack, MsgPack.State -> Try({ value : I128, rest : MsgPack.State }, MsgPack.Err)
+	parse_key_i128 = |encoding, s| MsgPack.parse_i128(encoding, s)
 
-	parse_key_dec : MsgPack, U64 -> Try({ value : Dec, rest : U64 }, MsgPack.Err)
-	parse_key_dec = |encoding, at| MsgPack.parse_dec(encoding, at)
+	parse_key_dec : MsgPack, MsgPack.State -> Try({ value : Dec, rest : MsgPack.State }, MsgPack.Err)
+	parse_key_dec = |encoding, s| MsgPack.parse_dec(encoding, s)
 
-	parse_key_f32 : MsgPack, U64 -> Try({ value : F32, rest : U64 }, MsgPack.Err)
-	parse_key_f32 = |encoding, at| MsgPack.parse_f32(encoding, at)
+	parse_key_f32 : MsgPack, MsgPack.State -> Try({ value : F32, rest : MsgPack.State }, MsgPack.Err)
+	parse_key_f32 = |encoding, s| MsgPack.parse_f32(encoding, s)
 
-	parse_key_f64 : MsgPack, U64 -> Try({ value : F64, rest : U64 }, MsgPack.Err)
-	parse_key_f64 = |encoding, at| MsgPack.parse_f64(encoding, at)
+	parse_key_f64 : MsgPack, MsgPack.State -> Try({ value : F64, rest : MsgPack.State }, MsgPack.Err)
+	parse_key_f64 = |encoding, s| MsgPack.parse_f64(encoding, s)
 
 	# ---------------------------------------------------------------- encode
 

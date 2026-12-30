@@ -29,8 +29,9 @@ jobs:
         run: tools/roc/roc fmt --check package tests
       - name: roc check
         run: tools/roc/roc check --specialize=yes package/main.roc
+      # -j1: with more jobs the compiler of the pin sometimes crashes (SIGSEGV) on the recursive types of the tests.
       - name: roc test (--specialize=yes)
-        run: tools/roc/roc test --specialize=yes tests/main.roc
+        run: tools/roc/roc test -j1 --specialize=yes tests/main.roc
       - name: roc test (default lowering)
         run: tools/roc/roc test tests/main.roc
       - name: Bundle and check the bundle

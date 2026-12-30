@@ -62,6 +62,15 @@ back = MsgPack.parse(bytes)
 
 A number is read at any width that holds it, and refused when it does not fit the type, so an `I64` or a `U64` above 2^53 is exact. A count (array, map) larger than the bytes left is `InvalidMsgPack`, so a bad count cannot ask for memory that the input does not hold. Trailing bytes are invalid. Values survive added, removed and reordered fields. Give the version of a stored value in its key, as the bytes have no version.
 
+## Limits
+
+Bytes from outside cannot make a read ask for memory or stack out of proportion to them.
+
+- A list or dict of at most 16 entries gets its room from its header. A longer one grows while it is read, so the counts of headers that are not followed by their entries ask for no memory.
+- Lists and maps nest at most 128 deep, else `InvalidMsgPack` at the first header that is deeper. A record, a dict, a list, a tuple and a tag are one level each, so a tag with a record payload is two. This also holds for the value of an unknown field.
+
+So a read refuses some valid data: a value of more than 128 levels, such as a linked list of more than 127 links as tags, or a tree of more than 64 nodes from root to leaf with each node a tag that holds its children in a list. `encode` writes such a value. In the declared-count form, a record that has no field written cannot be told apart from a record that holds the next one, so a list of more than 127 such records is refused too.
+
 ## The declared-count form
 
 Some writers put the number of fields that the type declares in the map header of a record, also the absent `?:` and `Try(_, [Missing])` fields, and then write only the present fields. Such bytes are not valid MessagePack. `parse_declared_count` reads them:
@@ -75,7 +84,7 @@ One case is not read: a child record with an absent field whose name is also the
 ## Tests
 
 ```sh
-roc test --specialize=yes tests/main.roc
+roc test -j1 --specialize=yes tests/main.roc
 ```
 
 `scripts/release.sh VERSION` makes the bundle of a release (`roc bundle`) and checks it from a local server in an empty Roc cache.
