@@ -40,6 +40,7 @@ back = MsgPack.parse(bytes)
 |---|---|---|
 | `MsgPack.encode` | `a -> List(U8) where [a.MsgPack.Encodable([])]` | The bytes of a value. It never fails. |
 | `MsgPack.parse` | `List(U8) -> Try(a, MsgPack.Err) where [a.MsgPack.Parseable(MsgPack.Err)]` | One value of the type, then no more bytes. |
+| `MsgPack.parse_prefix` | `List(U8) -> Try({ value : a, rest : U64 }, MsgPack.Err) where [a.MsgPack.Parseable(MsgPack.Err)]` | The value at the start of the bytes, and the offset after it. |
 | `MsgPack.parse_declared_count` | `List(U8) -> Try(a, MsgPack.Err) where [a.MsgPack.Parseable(MsgPack.Err), a.MsgPack.Encodable([])]` | As `parse`, and also reads the declared-count form (see below). |
 | `MsgPack.encode_declared_count` | `a -> List(U8) where [a.MsgPack.Encodable([])]` | The bytes in the declared-count form, for test data. |
 | `MsgPack.Err` | `[InvalidMsgPack(U64), MissingField]` | `InvalidMsgPack(at)`: the bytes are not a value of the type at byte `at`. `MissingField`: a required record field is absent. |
@@ -70,6 +71,8 @@ Bytes from outside cannot make a read ask for memory or stack out of proportion 
 - Lists and maps nest at most 128 deep, else `InvalidMsgPack` at the first header that is deeper. A record, a dict, a list, a tuple and a tag are one level each, so a tag with a record payload is two. This also holds for the value of an unknown field.
 
 So a read refuses some valid data: a value of more than 128 levels, such as a linked list of more than 127 links as tags, or a tree of more than 64 nodes from root to leaf with each node a tag that holds its children in a list. `encode` writes such a value. In the declared-count form, a record that has no field written cannot be told apart from a record that holds the next one, so a list of more than 127 such records is refused too.
+
+These limits are those of `parse`, `parse_declared_count` and `parse_prefix`. Code that runs `parser_for` itself gets no depth limit, and the state of the parser is a record, not the offset as in 0.1.0: use `parse_prefix` instead.
 
 ## The declared-count form
 

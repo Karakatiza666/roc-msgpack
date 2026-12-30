@@ -82,6 +82,12 @@ MsgPack := { bytes : List(U8), declared : Bool }.{
 	parse : List(U8) -> Try(a, MsgPack.Err) where [a.Parseable(MsgPack.Err)]
 	parse = |bytes| read(bytes, Bool.False)
 
+	## The value at the start of `bytes`, and the offset after it, for a caller that has more
+	## bytes behind the value. It has the limits of `parse`. A caller that runs `parser_for`
+	## itself does not get the depth limit.
+	parse_prefix : List(U8) -> Try({ value : a, rest : U64 }, MsgPack.Err) where [a.Parseable(MsgPack.Err)]
+	parse_prefix = |bytes| read_prefix(bytes, Bool.False)
+
 	## The bytes of `value` in the declared-count form: each record's map header has the number
 	## of fields that the type declares, also the absent `?:` and `Try(_, [Missing])` fields,
 	## and only the present fields follow. This is not valid MessagePack when a field is absent;
@@ -115,11 +121,17 @@ MsgPack := { bytes : List(U8), declared : Bool }.{
 
 	read : List(U8), Bool -> Try(a, MsgPack.Err) where [a.Parseable(MsgPack.Err)]
 	read = |bytes, declared| {
+		r = read_prefix(bytes, declared)?
+		if (r.rest == bytes.len()) Ok(r.value) else Err(InvalidMsgPack(r.rest))
+	}
+
+	read_prefix : List(U8), Bool -> Try({ value : a, rest : U64 }, MsgPack.Err) where [a.Parseable(MsgPack.Err)]
+	read_prefix = |bytes, declared| {
 		check_depth(bytes, declared)?
 		Shape : a
 		p = Shape.parser_for(MsgPack.{ bytes, declared })
 		r = p({ at: 0, left: 0, outer: [] })?
-		if (r.rest.at == bytes.len()) Ok(r.value) else Err(InvalidMsgPack(r.rest.at))
+		Ok({ value: r.value, rest: r.rest.at })
 	}
 
 	## An error at the first list or map that is nested more than `max_depth` deep. The check

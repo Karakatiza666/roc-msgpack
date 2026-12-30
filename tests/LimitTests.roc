@@ -175,6 +175,17 @@ mixed_keys = |arrays| in_field(repeated([0x91], arrays, [0x00]).prepend(0x01).pr
 
 expect one_field(mixed_keys(126)).is_ok() and one_field(mixed_keys(127)).is_err()
 
+# `parse_prefix` gives the first value and where it ends, with the same limit.
+prefix : List(U8) -> Try({ value : Chain, rest : U64 }, MsgPack.Err)
+prefix = |bytes| MsgPack.parse_prefix(bytes)
+
+expect {
+	bytes = chain_of(127)
+	prefix(bytes.concat([0xc1])).map_ok(|r| r.rest) == Ok(bytes.len())
+}
+
+expect prefix(chain_of(128)) == Err(InvalidMsgPack(128 * 6))
+
 # Many values next to each other are not nested.
 expect flat_numbers(MsgPack.encode(List.repeat([[1.U8]], 1000))).is_ok()
 
